@@ -1,0 +1,570 @@
+
+Perp Signal Monitor (single file).
+Spider: Binance USDT-M (BTC, SOL) + Hyperliquid (HYPE, cross-venue funding).
+Signals: Bullish / Bearish / Mixed with evidence.
+Tracker: 15-minute directional accuracy with Wilson 95% CI.
+Run: python monitor.py   then open http://127.0.0.1:8000
+
+import asyncio
+import math
+import os
+import sqlite3
+import threading
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from statistics import mean
+
+import httpx
+import uvicorn
+from fastapi import FastAPI
+from fastapi.responses import HTMLResponse
+
+# ---------------- config ----------------
+COINS = ["BTC", "SOL", "HYPE"]
+BINANCE_SYMBOLS = {"BTC": "BTCUSDT", "SOL": "SOLUSDT"}   # HYPE is Hyperliquid-only here
+BINANCE = os.getenv("BINANCE_BASE", "https://fapi.binance.com")
+HL_INFO = "https://api.hyperliquid.xyz/info"
+POLL_SECONDS = 5
+HORIZON = 15 * 60          # prediction horizon, seconds
+PRED_EVERY = 60            # at most one prediction per coin per minute
+DB_PATH = Path(__file__).with_name("predictions.db")
+WEIGHTS = {"flow": 0.30, "book": 0.20, "trend": 0.15, "oi": 0.15, "funding": 0.20}
+BULL_T, BEAR_T = 0.15, -0.15
+
+
+# ---------------- spider ----------------
+def pct(a, b):
+    return (b - a) / a * 100 if a else None
+
+
+def book_metrics(bids, asks):
+    """bids sorted desc, asks sorted asc, as (price, size) tuples."""
+    bb, ba = bids[0][0], asks[0][0]
+    mid = (bb + ba) / 2
+    bl = sum(p * s for p, s in bids if p >= mid * 0.99)
+    al = sum(p * s for p, s in asks if p <= mid * 1.01)
+    tot = bl + al
+    return {
+        "mid": mid,
+        "spread_bps": (ba - bb) / mid * 1e4,
+        "bid_liq": bl,
+        "ask_liq": al,
+        "imbalance": (bl - al) / tot if tot else 0.0,
+    }
+
+
+class Spider:
+    def __init__(self):
+        self.http = httpx.AsyncClient(timeout=8.0)
+
+    async def poll(self):
+        try:
+            hl = await self.hl_meta()
+        except Exception as e:  # don't let HL metadata failure kill the whole cycle
+            print("[spider] hyperliquid meta failed:", repr(e))
+            hl = {}
+        res = await asyncio.gather(
+            *(self.snap(c, hl.get(c, {}), hl) for c in COINS),
+            return_exceptions=True,
+        )
+        out = {}
+        for c, r in zip(COINS, res):
+            if isinstance(r, Exception):
+                print(f"[spider] {c}: {r!r}")
+            else:
+                out[c] = r
+        return out
+
+    async def snap(self, coin, hl_info, hl_all):
+        if coin in BINANCE_SYMBOLS:
+            return await self.binance(coin, hl_all)
+        return await self.hyperliquid(coin, hl_info)
+
+    async def hl_post(self, body):
+        r = await self.http.post(HL_INFO, json=body)
+        r.raise_for_status()
+        return r.json()
+
+    async def hl_meta(self):
+        meta, ctxs = await self.hl_post({"type": "metaAndAssetCtxs"})
+        return {
+            u["name"]: {
+                "funding": float(c["funding"]),       # hourly rate
+                "oi": float(c["openInterest"]),       # in coins
+                "mark": float(c["markPx"]),
+                "oracle": float(c["oraclePx"]),
+            }
+            for u, c in zip(meta["universe"], ctxs)
+        }
+
+    async def hyperliquid(self, coin, info):
+        now = int(time.time() * 1000)
+        book, fh, candles = await asyncio.gather(
+            self.hl_post({"type": "l2Book", "coin": coin}),
+            self.hl_post({"type": "fundingHistory", "coin": coin,
+                          "startTime": now - 24 * 3600_000}),
+            self.hl_post({"type": "candleSnapshot", "req": {
+                "coin": coin, "interval": "1m",
+                "startTime": now - 70 * 60_000, "endTime": now}}),
+        )
+        bids = [(float(x["px"]), float(x["sz"])) for x in book["levels"][0]]
+        asks = [(float(x["px"]), float(x["sz"])) for x in book["levels"][1]]
+        closes = [float(c["c"]) for c in candles]
+        if not closes:
+            raise RuntimeError(f"no candles for {coin}")
+        rates = [float(x["fundingRate"]) for x in fh]
+        price = info.get("mark") or closes[-1]
+        f8 = info.get("funding", 0.0) * 8
+        return {
+            "coin": coin,
+            "venue": "Hyperliquid",
+            "price": price,
+            "funding_8h": f8,
+            "funding_est_8h": f8,                    # HL funding is already predicted hourly
+            "funding_24h_avg": mean(rates) * 8 if rates else None,
+            "premium_pct": None,
+            "oi_usd": info.get("oi", 0.0) * price,
+            "oi_change_1h_pct": None,                # no public OI history endpoint
+            "ret_5m_pct": pct(closes[-6], closes[-1]) if len(closes) >= 6 else None,
+            "ret_60m_pct": pct(closes[0], closes[-1]) if len(closes) >= 2 else None,
+            "taker_buy_ratio_60s": None,             # needs websocket trade feed
+            "book": book_metrics(bids, asks),
+            "hl_funding_8h": f8,
+            "next_funding_ms": None,
+        }
+
+    async def binance(self, coin, hl_all):
+        sym = BINANCE_SYMBOLS[coin]
+        now = int(time.time() * 1000)
+
+        async def g(path, **p):
+            r = await self.http.get(BINANCE + path, params={"symbol": sym, **p})
+            r.raise_for_status()
+            return r.json()
+
+        prem, oi, oi_hist, fund_hist, depth, trades, klines = await asyncio.gather(
+            g("/fapi/v1/premiumIndex"),
+            g("/fapi/v1/openInterest"),
+            g("/futures/data/openInterestHist", period="5m", limit=13),
+            g("/fapi/v1/fundingRate", limit=3),
+            g("/fapi/v1/depth", limit=100),
+            g("/fapi/v1/aggTrades", startTime=now - 60_000, endTime=now, limit=1000),
+            g("/fapi/v1/klines", interval="1m", limit=61),
+        )
+
+        price, index = float(prem["markPrice"]), float(prem["indexPrice"])
+        premium = (price - index) / index
+        # Approximate next funding: Binance clamp formula, with current premium as proxy.
+        funding_est = premium + max(-0.0005, min(0.0005, 0.0001 - premium))
+
+        oi_list = oi_hist
+        oi_chg = (pct(float(oi_list[0]["sumOpenInterestValue"]),
+                      float(oi_list[-1]["sumOpenInterestValue"]))
+                  if oi_list else None)
+        fund_avg = mean(float(x["fundingRate"]) for x in fund_hist) if fund_hist else None
+
+        buy = sell = 0.0
+        for t in trades:
+            notional = float(t["p"]) * float(t["q"])
+            if t["m"]:      # buyer was maker, so the aggressor sold
+                sell += notional
+            else:
+                buy += notional
+        tot = buy + sell
+
+        bids = [(float(a), float(b)) for a, b in depth["bids"]]
+        asks = [(float(a), float(b)) for a, b in depth["asks"]]
+        closes = [float(k[4]) for k in klines]
+        hl_info = hl_all.get(coin, {})
+
+        return {
+            "coin": coin,
+            "venue": "Binance USDT-M",
+            "price": price,
+            "funding_8h": float(prem["lastFundingRate"]),
+            "funding_est_8h": funding_est,
+            "funding_24h_avg": fund_avg,
+            "premium_pct": premium * 100,
+            "oi_usd": float(oi["openInterest"]) * price,
+            "oi_change_1h_pct": oi_chg,
+            "ret_5m_pct": pct(closes[-6], closes[-1]),
+            "ret_60m_pct": pct(closes[0], closes[-1]),
+            "taker_buy_ratio_60s": buy / tot if tot else None,
+            "book": book_metrics(bids, asks),
+            "hl_funding_8h": hl_info.get("funding", 0.0) * 8 if hl_info else None,
+            "next_funding_ms": int(prem["nextFundingTime"]),
+        }
+
+
+# ---------------- signals ----------------
+def clip(x, lo=-1.0, hi=1.0):
+    return max(lo, min(hi, x))
+
+
+def lean(score):
+    if score > 0.05:
+        return "bullish"
+    if score < -0.05:
+        return "bearish"
+    return "neutral"
+
+
+def compute_signal(s):
+    parts = []  # (factor, score in [-1, 1], evidence text)
+
+    r = s.get("taker_buy_ratio_60s")
+    if r is not None:
+        parts.append(("flow", clip((r - 0.5) * 4),
+                      f"Taker buy share {r*100:.1f}% of last 60s volume"))
+
+    b = s["book"]
+    imb = b["imbalance"]
+    parts.append(("book", clip(imb * 2),
+                  f"Book imbalance {imb:+.2f}: ${b['bid_liq']/1e6:.2f}M bids vs "
+                  f"${b['ask_liq']/1e6:.2f}M asks within 1% of mid, "
+                  f"spread {b['spread_bps']:.1f} bps"))
+
+    p5, p60 = s.get("ret_5m_pct"), s.get("ret_60m_pct")
+    if p5 is not None and p60 is not None:
+        sc = 0.5 * clip(p5 / 0.3) + 0.5 * clip(p60 / 1.0)
+        parts.append(("trend", sc, f"Price {p5:+.2f}% (5m), {p60:+.2f}% (60m)"))
+
+    oc = s.get("oi_change_1h_pct")
+    if oc is not None and p60 is not None:
+        if oc > 0.3:
+            sc, txt = clip(p60 / 0.5), "rising OI confirms the move"
+        elif oc < -0.3:
+            sc, txt = -0.5 * clip(p60 / 0.5), "falling OI means unwinds, so the move may fade"
+        else:
+            sc, txt = 0.0, "OI roughly flat"
+        parts.append(("oi", sc, f"OI {oc:+.2f}% (1h): {txt}"))
+
+    f8 = s.get("funding_8h")
+    if f8 is not None:
+        sc = clip(-f8 / 0.0003)    # contrarian: crowded longs are bearish
+        crowd = ("longs paying shorts (crowded long)" if f8 > 0.0001 else
+                 "shorts paying longs (crowded short)" if f8 < -0.0001 else "neutral")
+        parts.append(("funding", sc, f"Funding {f8*100:+.4f}% per 8h, {crowd}"))
+
+    present = {p[0] for p in parts}
+    missing = [k for k in WEIGHTS if k not in present]
+    if not parts:
+        return {"label": "Mixed", "score": 0.0, "confidence": 0.0,
+                "evidence": [], "missing": missing}
+
+    wsum = sum(WEIGHTS[n] for n, _, _ in parts)
+    score = sum(WEIGHTS[n] * sc for n, sc, _ in parts) / wsum
+    label = "Bullish" if score >= BULL_T else "Bearish" if score <= BEAR_T else "Mixed"
+    return {
+        "label": label,
+        "score": round(score, 3),
+        "confidence": round(abs(score), 3),
+        "evidence": [{"factor": n, "score": round(sc, 2), "lean": lean(sc), "text": t}
+                     for n, sc, t in parts],
+        "missing": missing,
+    }
+
+
+# ---------------- tracker ----------------
+def wilson(k, n, z=1.96):
+    if n == 0:
+        return None
+    p = k / n
+    d = 1 + z * z / n
+    c = (p + z * z / (2 * n)) / d
+    h = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d
+    return [round(max(0, c - h), 3), round(min(1, c + h), 3)]
+
+
+class Store:
+    def __init__(self, path):
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.lock = threading.Lock()
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS prices(coin TEXT, ts REAL, price REAL);
+            CREATE INDEX IF NOT EXISTS ix_prices ON prices(coin, ts);
+            CREATE TABLE IF NOT EXISTS predictions(
+                id INTEGER PRIMARY KEY, coin TEXT, created REAL, entry REAL,
+                label TEXT, score REAL, direction INTEGER, due REAL,
+                exit_price REAL, correct INTEGER);
+        """)
+        self.last = {}
+
+    def q(self, sql, args=()):
+        with self.lock:
+            rows = self.db.execute(sql, args).fetchall()
+            self.db.commit()
+            return rows
+
+    def record_price(self, coin, price):
+        now = time.time()
+        self.q("INSERT INTO prices VALUES (?,?,?)", (coin, now, price))
+        self.q("DELETE FROM prices WHERE ts < ?", (now - 3 * 3600,))
+
+    def maybe_predict(self, coin, sig, price):
+        now = time.time()
+        if now - self.last.get(coin, 0) < PRED_EVERY:
+            return
+        self.last[coin] = now
+        d = {"Bullish": 1, "Bearish": -1}.get(sig["label"], 0)
+        self.q("INSERT INTO predictions (coin, created, entry, label, score, direction, due) "
+               "VALUES (?,?,?,?,?,?,?)",
+               (coin, now, price, sig["label"], sig["score"], d, now + HORIZON))
+
+    def resolve_due(self):
+        now = time.time()
+        due = self.q("SELECT id, coin, entry, direction, due FROM predictions "
+                     "WHERE exit_price IS NULL AND due <= ?", (now,))
+        for pid, coin, entry, d, dl in due:
+            row = self.q("SELECT price FROM prices WHERE coin=? AND ts>=? "
+                         "ORDER BY ts LIMIT 1", (coin, dl))
+            if not row:
+                continue  # wait for the next tick after the deadline
+            exit_p = row[0][0]
+            correct = None
+            if d:  # abstentions (Mixed) get no correctness value
+                correct = int((d > 0 and exit_p > entry) or (d < 0 and exit_p < entry))
+            self.q("UPDATE predictions SET exit_price=?, correct=? WHERE id=?",
+                   (exit_p, correct, pid))
+
+    def stats(self, coin=None):
+        w, a = ("AND coin=?", (coin,)) if coin else ("", ())
+        n, k = self.q("SELECT COUNT(*), COALESCE(SUM(correct),0) FROM predictions "
+                      f"WHERE exit_price IS NOT NULL AND direction!=0 {w}", a)[0]
+        ab = self.q("SELECT COUNT(*) FROM predictions "
+                    f"WHERE exit_price IS NOT NULL AND direction=0 {w}", a)[0][0]
+        pe = self.q(f"SELECT COUNT(*) FROM predictions WHERE exit_price IS NULL {w}", a)[0][0]
+        return {"calls": n, "hits": k,
+                "hit_rate": round(k / n, 3) if n else None,
+                "ci95": wilson(k, n),          # if this straddles 0.5, no edge shown yet
+                "abstains": ab, "pending": pe}
+
+    def accuracy(self):
+        coins = [r[0] for r in self.q("SELECT DISTINCT coin FROM predictions")]
+        return {"overall": self.stats(),
+                "by_coin": {c: self.stats(c) for c in coins}}
+
+    def recent(self, limit=25):
+        keys = ["coin", "created", "entry", "label", "score", "due", "exit_price", "correct"]
+        rows = self.q("SELECT coin, created, entry, label, score, due, exit_price, correct "
+                      "FROM predictions ORDER BY id DESC LIMIT ?", (limit,))
+        return [dict(zip(keys, r)) for r in rows]
+
+
+# ---------------- app ----------------
+STATE = {"coins": {}, "updated": None, "errors": 0}
+spider = Spider()
+store = Store(DB_PATH)
+
+
+async def worker():
+    while True:
+        try:
+            snaps = await spider.poll()
+            for coin, snap in snaps.items():
+                sig = compute_signal(snap)
+                STATE["coins"][coin] = {"snap": snap, "sig": sig}
+                store.record_price(coin, snap["price"])
+                store.maybe_predict(coin, sig, snap["price"])
+            store.resolve_due()
+            STATE["updated"] = time.time()
+        except Exception as e:
+            STATE["errors"] += 1
+            print("worker error:", repr(e))
+        await asyncio.sleep(POLL_SECONDS)
+
+
+@asynccontextmanager
+async def lifespan(app):
+    task = asyncio.create_task(worker())
+    yield
+    task.cancel()
+    await spider.http.aclose()
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.get("/api/state")
+async def api_state():
+    return {
+        "coins": STATE["coins"],
+        "updated": STATE["updated"],
+        "errors": STATE["errors"],
+        "accuracy": store.accuracy(),
+        "recent": store.recent(),
+    }
+
+
+@app.get("/", response_class=HTMLResponse)
+async def index():
+    return HTML
+
+
+HTML = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Perp Signal Monitor</title>
+<style>
+:root{--bg:#0b0e14;--p:#141a24;--l:#232d3d;--t:#d7dee9;--m:#7d8aa0;--bull:#22c55e;--bear:#ef4444;--mix:#f59e0b}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--t);font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+header{padding:14px 20px;border-bottom:1px solid var(--l);display:flex;justify-content:space-between;align-items:center}
+h1{font-size:17px;margin:0}
+#status{color:var(--m);font-size:12px}
+main{padding:18px 20px;display:grid;gap:16px}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:16px}
+.panel{background:var(--p);border:1px solid var(--l);border-radius:10px;padding:14px}
+h2{font-size:12px;color:var(--m);text-transform:uppercase;letter-spacing:.05em;margin:14px 0 6px}
+.top{display:flex;justify-content:space-between;align-items:flex-start}
+.coin{font-size:20px;font-weight:700}
+.sub{color:var(--m);font-size:12px}
+.badge{padding:4px 10px;border-radius:999px;font-weight:700;font-size:13px}
+.Bullish{background:rgba(34,197,94,.15);color:var(--bull)}
+.Bearish{background:rgba(239,68,68,.15);color:var(--bear)}
+.Mixed{background:rgba(245,158,11,.15);color:var(--mix)}
+.bar{height:8px;background:#1e2838;border-radius:4px;overflow:hidden;display:flex;margin:6px 0}
+.bar i{display:block;height:100%}
+.lbl{display:flex;justify-content:space-between;font-size:11px;color:var(--m)}
+.kv{display:grid;grid-template-columns:1fr 1fr;gap:8px 14px;margin:10px 0}
+.kv span{display:block;color:var(--m);font-size:11px;text-transform:uppercase}
+ul{list-style:none;padding:0;margin:0}
+li{border-top:1px solid var(--l);padding:5px 0;font-size:13px}
+.lean{font-weight:700;margin-right:6px;font-size:11px;text-transform:uppercase}
+.bullish{color:var(--bull)}.bearish{color:var(--bear)}.neutral{color:var(--m)}
+table{width:100%;border-collapse:collapse;font-size:13px}
+th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--l)}
+th{color:var(--m);font-size:11px;text-transform:uppercase}
+.pos{color:var(--bull)}.neg{color:var(--bear)}
+.dim{color:var(--m);font-size:12px}
+</style></head>
+<body>
+<header><h1>Perp Signal Monitor · BTC · SOL · HYPE</h1><div id="status">Connecting…</div></header>
+<main>
+<div class="cards" id="cards"></div>
+
+<div class="panel">
+<h2>Market spider: funding &amp; open interest</h2>
+<table><thead><tr>
+<th>Coin</th><th>Venue</th><th>Funding 8h</th><th>Est. next 8h</th><th>24h avg</th>
+<th>HL funding 8h</th><th>Premium</th><th>OI (USD)</th><th>OI 1h</th><th>Next funding</th>
+</tr></thead><tbody id="spider"></tbody></table>
+</div>
+
+<div class="panel">
+<h2>15-minute prediction accuracy</h2>
+<table><thead><tr>
+<th>Scope</th><th>Calls</th><th>Hits</th><th>Hit rate</th><th>95% CI</th><th>Abstains (Mixed)</th><th>Pending</th>
+</tr></thead><tbody id="acc"></tbody></table>
+<p class="dim">A CI that straddles 50% means no demonstrated edge yet. Small samples are noisy.</p>
+</div>
+
+<div class="panel">
+<h2>Recent predictions</h2>
+<table><thead><tr>
+<th>Time</th><th>Coin</th><th>Call</th><th>Score</th><th>Entry</th><th>Exit (15m)</th><th>Result</th>
+</tr></thead><tbody id="recent"></tbody></table>
+</div>
+
+<p class="dim">Research tool only. Not financial advice. Signals are probabilistic and can be wrong.</p>
+</main>
+
+<script>
+const ORDER=["BTC","SOL","HYPE"];
+const $=id=>document.getElementById(id);
+const usd=n=>n==null?"—":new Intl.NumberFormat("en-US",{style:"currency",currency:"USD",notation:"compact",maximumFractionDigits:2}).format(n);
+const px=n=>n==null?"—":n>=1000?n.toLocaleString("en-US",{maximumFractionDigits:1}):Number(n.toPrecision(5)).toString();
+const pct=(n,d=2)=>n==null?"—":(n>=0?"+":"")+n.toFixed(d)+"%";
+const rate=r=>r==null?"—":(r*100).toFixed(4)+"%";
+const tm=t=>new Date(t).toLocaleTimeString();
+const cls=x=>x==null||x===0?"":x>0?"pos":"neg";
+
+function card(c,v){
+  if(!v) return `<div class="panel"><div class="coin">${c}</div><div class="sub">No data yet. If this persists, check the terminal. Binance may be blocking your region.</div></div>`;
+  const s=v.snap, g=v.sig;
+  const buy=s.taker_buy_ratio_60s;
+  const flow = buy==null
+    ? `<div class="sub">Trade flow unavailable on this venue (no public trade feed wired up).</div>`
+    : `<div class="lbl"><span>Sell ${((1-buy)*100).toFixed(1)}%</span><span>Buy ${(buy*100).toFixed(1)}%</span></div>
+       <div class="bar"><i style="width:${buy*100}%;background:var(--bull)"></i><i style="width:${(1-buy)*100}%;background:var(--bear)"></i></div>`;
+  const b=s.book, tot=(b.bid_liq+b.ask_liq)||1, bp=b.bid_liq/tot*100;
+  const book=`<div class="lbl"><span>Bids ${usd(b.bid_liq)}</span><span>Asks ${usd(b.ask_liq)}</span></div>
+    <div class="bar"><i style="width:${bp}%;background:var(--bull)"></i><i style="width:${100-bp}%;background:var(--bear)"></i></div>
+    <div class="lbl"><span>Liquidity within 1% of mid</span><span>Spread ${b.spread_bps.toFixed(2)} bps</span></div>`;
+  const ev=g.evidence.map(e=>`<li><span class="lean ${e.lean}">${e.lean}</span>${e.text}</li>`).join("");
+  const miss=g.missing.length?`<div class="sub" style="margin-top:6px">No data for: ${g.missing.join(", ")}</div>`:"";
+  return `<div class="panel">
+    <div class="top">
+      <div><div class="coin">${c}</div><div class="sub">${s.venue} · ${px(s.price)}</div></div>
+      <span class="badge ${g.label}">${g.label}</span>
+    </div>
+    <div class="lbl" style="margin-top:10px"><span>Bearish</span><span>score ${g.score.toFixed(2)} · conf ${(g.confidence*100).toFixed(0)}%</span><span>Bullish</span></div>
+    <div class="kv">
+      <div><span>Open interest</span><b>${usd(s.oi_usd)}</b></div>
+      <div><span>OI 1h</span><b class="${cls(s.oi_change_1h_pct)}">${pct(s.oi_change_1h_pct)}</b></div>
+      <div><span>Funding 8h</span><b class="${cls(-s.funding_8h)}">${rate(s.funding_8h)}</b></div>
+      <div><span>Est. next 8h</span><b>${rate(s.funding_est_8h)}</b></div>
+    </div>
+    <h2>Buy / sell pressure (60s taker flow)</h2>${flow}
+    <h2>Order book liquidity</h2>${book}
+    <h2>Evidence</h2><ul>${ev}</ul>${miss}
+  </div>`;
+}
+
+function spider(coins){
+  $("spider").innerHTML=ORDER.filter(c=>coins[c]).map(c=>{
+    const s=coins[c].snap;
+    return `<tr><td><b>${c}</b></td><td>${s.venue}</td>
+      <td class="${cls(-s.funding_8h)}">${rate(s.funding_8h)}</td>
+      <td>${rate(s.funding_est_8h)}</td><td>${rate(s.funding_24h_avg)}</td>
+      <td>${rate(s.hl_funding_8h)}</td><td>${pct(s.premium_pct,3)}</td>
+      <td>${usd(s.oi_usd)}</td><td class="${cls(s.oi_change_1h_pct)}">${pct(s.oi_change_1h_pct)}</td>
+      <td>${s.next_funding_ms?tm(s.next_funding_ms):"hourly (HL)"}</td></tr>`;
+  }).join("");
+}
+
+function acc(a){
+  const row=(n,s)=>`<tr><td><b>${n}</b></td><td>${s.calls}</td><td>${s.hits}</td>
+    <td>${s.hit_rate==null?"—":(s.hit_rate*100).toFixed(1)+"%"}</td>
+    <td>${s.ci95?(s.ci95[0]*100).toFixed(1)+"% – "+(s.ci95[1]*100).toFixed(1)+"%":"—"}</td>
+    <td>${s.abstains}</td><td>${s.pending}</td></tr>`;
+  let h=row("Overall",a.overall);
+  for(const c of ORDER) if(a.by_coin[c]) h+=row(c,a.by_coin[c]);
+  $("acc").innerHTML=h;
+}
+
+function recent(rows){
+  $("recent").innerHTML=rows.map(r=>{
+    const res = r.correct==null ? (r.exit_price==null ? "pending" : "abstain")
+              : r.correct ? '<span class="pos">hit</span>' : '<span class="neg">miss</span>';
+    return `<tr><td>${tm(r.created*1000)}</td><td>${r.coin}</td>
+      <td><span class="badge ${r.label}">${r.label}</span></td>
+      <td>${r.score.toFixed(2)}</td><td>${px(r.entry)}</td>
+      <td>${r.exit_price==null?"—":px(r.exit_price)}</td><td>${res}</td></tr>`;
+  }).join("");
+}
+
+async function refresh(){
+  try{
+    const st=await (await fetch("/api/state")).json();
+    $("cards").innerHTML=ORDER.map(c=>card(c,st.coins[c])).join("");
+    spider(st.coins);
+    acc(st.accuracy);
+    recent(st.recent);
+    $("status").textContent=st.updated
+      ? `Updated ${tm(st.updated*1000)} · poll errors: ${st.errors}`
+      : "Waiting for first poll…";
+  }catch(e){
+    $("status").textContent="Connection error: "+e.message;
+  }
+}
+refresh();
+setInterval(refresh,3000);
+</script>
+</body></html>
+"""
+
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="127.0.0.1", port=8000)
